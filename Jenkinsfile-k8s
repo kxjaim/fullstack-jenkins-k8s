@@ -7,7 +7,7 @@ pipeline {
 
     environment {
         BUILD_TAG = "${env.BUILD_NUMBER}"
-        KUBECONFIG = "/data/kube/config"
+        KUBECONFIG = "/var/lib/jenkins/.kube/config"
         NAMESPACE = "attractions"
         API_IMAGE = "attractions-api"
         FRONTEND_IMAGE = "attractions-frontend"
@@ -33,6 +33,7 @@ pipeline {
                     echo "Checking out code..."
                     checkout scm
                     env.GIT_COMMIT_SHORT = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+                    echo "Deploying to Kubernetes"
                     echo "Build: ${BUILD_TAG}, Commit: ${env.GIT_COMMIT_SHORT}"
                 }
             }
@@ -67,13 +68,11 @@ pipeline {
                 script {
                     echo "Importing images to k3s..."
                     
-                    // Save และ import images เข้า k3s (containerd)
                     sh """
                         docker save ${API_IMAGE}:latest | sudo k3s ctr images import -
                         docker save ${FRONTEND_IMAGE}:latest | sudo k3s ctr images import -
                     """
                     
-                    // Verify images
                     sh """
                         sudo k3s ctr images list | grep attractions || true
                     """
@@ -92,7 +91,6 @@ pipeline {
                         string(credentialsId: 'MYSQL_ROOT_PASSWORD', variable: 'MYSQL_ROOT_PASS'),
                         string(credentialsId: 'MYSQL_PASSWORD', variable: 'MYSQL_PASS')
                     ]) {
-                        // Update secrets.yaml with actual passwords
                         sh """
                             sed -i 's|MYSQL_ROOT_PASSWORD:.*|MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASS}"|' k8s/secrets.yaml
                             sed -i 's|MYSQL_PASSWORD:.*|MYSQL_PASSWORD: "${MYSQL_PASS}"|' k8s/secrets.yaml
@@ -117,12 +115,10 @@ pipeline {
                         """
                     }
                     
-                    // Apply all manifests
                     sh """
                         kubectl apply -k k8s/
                     """
                     
-                    // Force restart deployments เพื่อ pull image ใหม่
                     sh """
                         kubectl rollout restart deployment/api -n ${NAMESPACE} || true
                         kubectl rollout restart deployment/frontend -n ${NAMESPACE} || true
@@ -153,19 +149,17 @@ pipeline {
         stage('Health Check') {
             steps {
                 script {
-                    echo "Performing health checks..."
-                    
-                    // รอให้ services พร้อม
+                    echo "Waiting for services to start..."
                     sh 'sleep 10'
-                    
+
+                    echo "Performing health check..."
+
                     sh """
-                        # Check API health
                         timeout 60 bash -c 'until curl -f http://localhost:30001/health; do sleep 2; done' || exit 1
                         
-                        # Check attractions endpoint
                         curl -f http://localhost:30001/attractions || exit 1
-                        
-                        echo "Health checks passed!"
+
+                        echo "Health check passed!"
                     """
                 }
             }
@@ -174,23 +168,25 @@ pipeline {
         stage('Verify Deployment') {
             steps {
                 script {
-                    echo "Verifying deployment..."
-                    
+                    echo "Verifying all services..."
+
                     sh """
                         echo "=== Pods Status ==="
                         kubectl get pods -n ${NAMESPACE} -o wide
-                        
+
                         echo ""
                         echo "=== Services ==="
                         kubectl get svc -n ${NAMESPACE}
-                        
+
                         echo ""
                         echo "=== Deployments ==="
                         kubectl get deployments -n ${NAMESPACE}
-                        
+
                         echo ""
-                        echo "=== Recent Events ==="
-                        kubectl get events -n ${NAMESPACE} --sort-by='.lastTimestamp' | tail -10
+                        echo "=== Deployed Services ==="
+                        echo "Frontend: http://192.168.20.53:30000"
+                        echo "API: http://192.168.20.53:30001"
+                        echo "phpMyAdmin: http://192.168.20.53:30888"
                     """
                 }
             }
@@ -204,9 +200,9 @@ pipeline {
             echo "Commit: ${env.GIT_COMMIT_SHORT}"
             echo ""
             echo "Access your application:"
-            echo "  - Frontend: http://<VPS_IP>:30000"
-            echo "  - API: http://<VPS_IP>:30001"
-            echo "  - phpMyAdmin: http://<VPS_IP>:30888"
+            echo "  - Frontend: http://192.168.20.53:30000"
+            echo "  - API: http://192.168.20.53:30001"
+            echo "  - phpMyAdmin: http://192.168.20.53:30888"
         }
         failure {
             echo "❌ Deployment failed!"
@@ -223,7 +219,7 @@ pipeline {
             }
         }
         always {
-            echo "Cleaning up..."
+            echo "Cleaning up old Docker resources..."
             sh """
                 docker image prune -f
             """
