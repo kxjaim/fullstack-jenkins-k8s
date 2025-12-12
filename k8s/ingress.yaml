@@ -1,0 +1,40 @@
+# Optional: ใช้ Ingress แทน NodePort (ถ้ามี domain)
+# ถ้าไม่มี domain ใช้ NodePort ก็พอ
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: attractions-ingress
+  namespace: attractions
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+spec:
+  rules:
+    # เปลี่ยน host เป็น domain ของคุณ
+    - host: attractions.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-service
+                port:
+                  number: 3000
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: api-service
+                port:
+                  number: 3001
+    # สำหรับ phpMyAdmin
+    - host: pma.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: phpmyadmin-service
+                port:
+                  number: 80

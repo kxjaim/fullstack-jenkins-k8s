@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: attractions
+
+resources:
+  - namespace.yaml
+  - secrets.yaml
+  - configmap.yaml
+  - init-sql-configmap.yaml
+  - mysql-pvc.yaml
+  - mysql-deployment.yaml
+  - mysql-service.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - frontend-deployment.yaml
+  - frontend-service.yaml
+  - phpmyadmin-deployment.yaml
+  - phpmyadmin-service.yaml
+  # - ingress.yaml  # uncomment ถ้ามี domain

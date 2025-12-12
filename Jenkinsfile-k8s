@@ -1,0 +1,232 @@
+pipeline {
+    agent any
+
+    triggers {
+        pollSCM('H/2 * * * *')
+    }
+
+    environment {
+        BUILD_TAG = "${env.BUILD_NUMBER}"
+        KUBECONFIG = "/data/kube/config"
+        NAMESPACE = "attractions"
+        API_IMAGE = "attractions-api"
+        FRONTEND_IMAGE = "attractions-frontend"
+    }
+
+    parameters {
+        booleanParam(
+            name: 'CLEAN_DEPLOY',
+            defaultValue: false,
+            description: 'Delete all resources and redeploy (clears database)'
+        )
+        string(
+            name: 'API_HOST',
+            defaultValue: 'http://192.168.20.53:30001',
+            description: 'API host URL for frontend to connect to.'
+        )
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "Checking out code..."
+                    checkout scm
+                    env.GIT_COMMIT_SHORT = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+                    echo "Build: ${BUILD_TAG}, Commit: ${env.GIT_COMMIT_SHORT}"
+                }
+            }
+        }
+
+        stage('Build Docker Images') {
+            steps {
+                script {
+                    echo "Building Docker images..."
+                    
+                    // Build API image
+                    sh """
+                        docker build -t ${API_IMAGE}:${BUILD_TAG} -t ${API_IMAGE}:latest ./01_api
+                    """
+                    
+                    // Build Frontend image with API_HOST
+                    sh """
+                        docker build \
+                            --build-arg API_HOST=${params.API_HOST} \
+                            -t ${FRONTEND_IMAGE}:${BUILD_TAG} \
+                            -t ${FRONTEND_IMAGE}:latest \
+                            ./02_frontend
+                    """
+                    
+                    echo "Docker images built successfully"
+                }
+            }
+        }
+
+        stage('Import Images to k3s') {
+            steps {
+                script {
+                    echo "Importing images to k3s..."
+                    
+                    // Save และ import images เข้า k3s (containerd)
+                    sh """
+                        docker save ${API_IMAGE}:latest | sudo k3s ctr images import -
+                        docker save ${FRONTEND_IMAGE}:latest | sudo k3s ctr images import -
+                    """
+                    
+                    // Verify images
+                    sh """
+                        sudo k3s ctr images list | grep attractions || true
+                    """
+                    
+                    echo "Images imported to k3s"
+                }
+            }
+        }
+
+        stage('Prepare K8s Secrets') {
+            steps {
+                script {
+                    echo "Preparing Kubernetes secrets..."
+                    
+                    withCredentials([
+                        string(credentialsId: 'MYSQL_ROOT_PASSWORD', variable: 'MYSQL_ROOT_PASS'),
+                        string(credentialsId: 'MYSQL_PASSWORD', variable: 'MYSQL_PASS')
+                    ]) {
+                        // Update secrets.yaml with actual passwords
+                        sh """
+                            sed -i 's|MYSQL_ROOT_PASSWORD:.*|MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASS}"|' k8s/secrets.yaml
+                            sed -i 's|MYSQL_PASSWORD:.*|MYSQL_PASSWORD: "${MYSQL_PASS}"|' k8s/secrets.yaml
+                        """
+                    }
+                    
+                    echo "Secrets prepared"
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                script {
+                    echo "Deploying to Kubernetes..."
+                    
+                    if (params.CLEAN_DEPLOY) {
+                        echo "WARNING: Performing clean deploy (deleting all resources)"
+                        sh """
+                            kubectl delete namespace ${NAMESPACE} --ignore-not-found=true
+                            sleep 5
+                        """
+                    }
+                    
+                    // Apply all manifests
+                    sh """
+                        kubectl apply -k k8s/
+                    """
+                    
+                    // Force restart deployments เพื่อ pull image ใหม่
+                    sh """
+                        kubectl rollout restart deployment/api -n ${NAMESPACE} || true
+                        kubectl rollout restart deployment/frontend -n ${NAMESPACE} || true
+                    """
+                    
+                    echo "Deployment initiated"
+                }
+            }
+        }
+
+        stage('Wait for Rollout') {
+            steps {
+                script {
+                    echo "Waiting for deployments to be ready..."
+                    
+                    sh """
+                        kubectl rollout status deployment/mysql -n ${NAMESPACE} --timeout=120s
+                        kubectl rollout status deployment/api -n ${NAMESPACE} --timeout=120s
+                        kubectl rollout status deployment/frontend -n ${NAMESPACE} --timeout=120s
+                        kubectl rollout status deployment/phpmyadmin -n ${NAMESPACE} --timeout=60s
+                    """
+                    
+                    echo "All deployments are ready"
+                }
+            }
+        }
+
+        stage('Health Check') {
+            steps {
+                script {
+                    echo "Performing health checks..."
+                    
+                    // รอให้ services พร้อม
+                    sh 'sleep 10'
+                    
+                    sh """
+                        # Check API health
+                        timeout 60 bash -c 'until curl -f http://localhost:30001/health; do sleep 2; done' || exit 1
+                        
+                        # Check attractions endpoint
+                        curl -f http://localhost:30001/attractions || exit 1
+                        
+                        echo "Health checks passed!"
+                    """
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            steps {
+                script {
+                    echo "Verifying deployment..."
+                    
+                    sh """
+                        echo "=== Pods Status ==="
+                        kubectl get pods -n ${NAMESPACE} -o wide
+                        
+                        echo ""
+                        echo "=== Services ==="
+                        kubectl get svc -n ${NAMESPACE}
+                        
+                        echo ""
+                        echo "=== Deployments ==="
+                        kubectl get deployments -n ${NAMESPACE}
+                        
+                        echo ""
+                        echo "=== Recent Events ==="
+                        kubectl get events -n ${NAMESPACE} --sort-by='.lastTimestamp' | tail -10
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ Kubernetes Deployment completed successfully!"
+            echo "Build: ${BUILD_TAG}"
+            echo "Commit: ${env.GIT_COMMIT_SHORT}"
+            echo ""
+            echo "Access your application:"
+            echo "  - Frontend: http://<VPS_IP>:30000"
+            echo "  - API: http://<VPS_IP>:30001"
+            echo "  - phpMyAdmin: http://<VPS_IP>:30888"
+        }
+        failure {
+            echo "❌ Deployment failed!"
+            script {
+                sh """
+                    echo "=== Pod Logs ==="
+                    kubectl logs -l app=api -n ${NAMESPACE} --tail=30 || true
+                    kubectl logs -l app=frontend -n ${NAMESPACE} --tail=30 || true
+                    
+                    echo ""
+                    echo "=== Describe Pods ==="
+                    kubectl describe pods -n ${NAMESPACE} || true
+                """
+            }
+        }
+        always {
+            echo "Cleaning up..."
+            sh """
+                docker image prune -f
+            """
+        }
+    }
+}
